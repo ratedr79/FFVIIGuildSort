@@ -4,6 +4,10 @@ Applies every change in the ECR launcher's recipe (C:\FF7EC\ECR\engine\data\mast
 "ecr_rebalancing" section, all groups on, default choices) to the UnknownX7 MasterData JSON, using the
 launcher's own engine code, and writes only the rows it changes or adds.
 
+It also adds every optional outfit pack the launcher knows (Sailor Barret, Alphreid's Regalia, ...),
+whether or not the pack is installed on this machine: the gameplay rows come from the launcher's
+reviewed pack code, the same way it adds them when a pack is installed and complete.
+
 The recipe edits server tables by column index; the UnknownX7 JSON lists each row's fields in the same
 column order, so column i is the row's i-th property.
 
@@ -87,6 +91,50 @@ for table, rows in work.get('added_rows', {}).items():
         add(table, row)
 mp._add_customizations(tables, work, lambda table: tables[table], add)
 
+# Optional outfit packs, installed or not (engine/costume_poc.py apply_recipe, as for a complete pack).
+from engine import costume_poc  # noqa: E402
+
+load('m_character_costume')
+stock_costumes = {row[0]: row for row in tables['m_character_costume']}
+optional_packs = []
+for pack_id in costume_poc.PACKS:
+    pack = costume_poc.get_pack(pack_id)
+    if pack.COSTUME in stock_costumes:
+        warnings.append(f'{pack.TITLE}: costume id {pack.COSTUME} is already in game data, skipped')
+        continue
+    base = stock_costumes.get(pack.BASE)
+    if base is None:
+        warnings.append(f'{pack.TITLE}: template costume {pack.BASE} is missing, skipped')
+        continue
+    row = list(base)
+    row[0] = pack.COSTUME
+    row[2] = pack.COSTUME
+    row[9] = pack.TEXT
+    row[5:9] = pack.R_ABILITIES
+    if pack.RARITY is not None:
+        row[12:14] = [pack.RARITY, 100]
+    row[14] = pack.COSTUME
+    add('m_character_costume', row)
+    stock_costumes[pack.COSTUME] = row
+    for table, rows in costume_poc._ability_rows(pack=pack_id).items():
+        load(table)
+        key_columns = costume_poc.COMPOSITE_KEYS.get(table, [0])
+        for ability_row in rows:
+            # A pack can reuse a row the recipe (or an earlier pack) already adds, as Cid's Highwind
+            # Legacy does with Earth/Phys. Sur Arcanum (26501): keep the first, warn only if they differ.
+            existing = next((r for r in tables[table]
+                             if all(r[c] == ability_row[c] for c in key_columns)), None)
+            if existing is not None:
+                if list(existing) != list(ability_row):
+                    warnings.append(f'{pack.TITLE}: {table} {[ability_row[c] for c in key_columns]} '
+                                    f'differs from the row already there, kept the existing one')
+                continue
+            add(table, ability_row)
+    work.setdefault('added_texts', {}).setdefault('m_character_costume', {})[pack.TEXT] = pack.TITLE
+    for table, values in costume_poc._ability_texts(pack=pack_id).items():
+        work['added_texts'].setdefault(table, {}).update(values)
+    optional_packs.append(pack)
+
 
 def as_object(table, row):
     names = fields.get(table)
@@ -129,6 +177,10 @@ for change in section['changes']:
                       | {str(x) for x in by_name.get(change['name'].rsplit(':', 1)[0].split('(')[0].strip().lower(), ())})
     changes.append({'id': change['id'], 'group': groups.get(change['group'], change['group']),
                     'name': change['name'], 'text': change['text'], 'gearIds': gear_ids})
+for pack in optional_packs:
+    changes.append({'id': f'optional-{pack.PACK_ID}', 'group': 'Optional Content', 'name': pack.TITLE,
+                    'text': 'Optional outfit pack, added when it is installed from the launcher.',
+                    'gearIds': [f'costume-{pack.COSTUME}']})
 
 texts = {str(text_id): value for values in work.get('added_texts', {}).values() for text_id, value in values.items()}
 output.parent.mkdir(parents=True, exist_ok=True)
