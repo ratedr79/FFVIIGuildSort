@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Hosting;
@@ -15,8 +16,9 @@ namespace FFVIIEverCrisisAnalyzer.Services
     /// <summary>
     /// The ECR (Reawakened) Rebalancing changes as rows to lay over the UnknownX7 MasterData
     /// (data/ecr/ecr-overlay.json, written by tools/build_ecr_overlay.py from the launcher's recipe).
-    /// When the launcher's recipe has changed since the overlay was built and the launcher's Python is
-    /// there, the overlay is rebuilt before use, so the ECR Gear Search follows the recipe on its own.
+    /// When the launcher's recipe or engine code (the optional outfit and weapon packs) has changed since
+    /// the overlay was built and the launcher's Python is there, the overlay is rebuilt before use, so the
+    /// ECR Gear Search follows the launcher on its own.
     /// </summary>
     public sealed class EcrOverlayStore
     {
@@ -30,7 +32,7 @@ namespace FFVIIEverCrisisAnalyzer.Services
         private readonly string _ecrRoot;
         private readonly object _sync = new();
         private Dictionary<string, Table> _tables = new(StringComparer.OrdinalIgnoreCase);
-        private DateTime _checkedRecipeWriteUtc;
+        private (DateTime Newest, int Count) _checkedSources;
 
         public EcrOverlayStore(ILogger<EcrOverlayStore> logger, IWebHostEnvironment environment, IConfiguration configuration)
         {
@@ -43,7 +45,7 @@ namespace FFVIIEverCrisisAnalyzer.Services
 
         public bool Available { get; private set; }
         public string? GeneratedUtc { get; private set; }
-        public string? RecipeSha256 { get; private set; }
+        public string? SourcesSha256 { get; private set; }
         public string? LastError { get; private set; }
         public IReadOnlyList<string> Warnings { get; private set; } = Array.Empty<string>();
         public IReadOnlyList<Change> Changes { get; private set; } = Array.Empty<Change>();
@@ -54,10 +56,11 @@ namespace FFVIIEverCrisisAnalyzer.Services
             new Dictionary<string, IReadOnlyList<Change>>();
 
         private string RecipePath => Path.Combine(_ecrRoot, "engine", "data", "masterdata-patches.json");
+        private string EnginePath => Path.Combine(_ecrRoot, "engine");
         private string PythonPath => Path.Combine(_ecrRoot, "python", "python.exe");
 
         /// <summary>
-        /// Rebuilds the overlay when the launcher's recipe differs from the one it was built from.
+        /// Rebuilds the overlay when the launcher's recipe or engine code differs from what it was built from.
         /// Returns true when the overlay changed (the data service should then reload).
         /// </summary>
         public bool RefreshFromRecipe()
@@ -66,27 +69,31 @@ namespace FFVIIEverCrisisAnalyzer.Services
             {
                 if (!File.Exists(RecipePath))
                     return false;
-                var written = File.GetLastWriteTimeUtc(RecipePath);
-                if (written == _checkedRecipeWriteUtc)
-                    return false;
-                _checkedRecipeWriteUtc = written;
-
                 string sha;
                 try
                 {
-                    sha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(RecipePath))).ToLowerInvariant();
+                    // The recipe, then the engine modules by name: tools/build_ecr_overlay.py hashes them the same way.
+                    var sources = new DirectoryInfo(EnginePath).GetFiles("*.py")
+                        .OrderBy(f => f.Name, StringComparer.Ordinal)
+                        .Prepend(new FileInfo(RecipePath)).ToList();
+                    var stamp = (sources.Max(f => f.LastWriteTimeUtc), sources.Count);
+                    if (stamp == _checkedSources)
+                        return false;
+                    _checkedSources = stamp;
+                    var lines = sources.Select(f => $"{f.Name}:{Sha256(File.ReadAllBytes(f.FullName))}\n");
+                    sha = Sha256(Encoding.UTF8.GetBytes(string.Concat(lines)));
                 }
                 catch (IOException ex)
                 {
-                    _logger.LogWarning(ex, "Could not read the ECR recipe at {Path}", RecipePath);
-                    _checkedRecipeWriteUtc = default;
+                    _logger.LogWarning(ex, "Could not read the ECR launcher's files in {Path}", EnginePath);
+                    _checkedSources = default;
                     return false;
                 }
-                if (sha == RecipeSha256)
+                if (sha == SourcesSha256)
                     return false;
                 if (!File.Exists(PythonPath) || !File.Exists(_builderPath))
                 {
-                    LastError = "The ECR launcher's recipe has changed, but its Python was not found to rebuild the overlay.";
+                    LastError = "The ECR launcher has changed, but its Python was not found to rebuild the overlay.";
                     return false;
                 }
 
@@ -154,6 +161,8 @@ namespace FFVIIEverCrisisAnalyzer.Services
             return rows;
         }
 
+        private static string Sha256(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+
         private static string KeyOf(JsonObject row, IReadOnlyList<string> keys) =>
             string.Join("|", keys.Select(k => row[k]?.ToJsonString() ?? "null"));
 
@@ -189,7 +198,7 @@ namespace FFVIIEverCrisisAnalyzer.Services
                 Texts = root["texts"]!.AsObject().ToDictionary(t => long.Parse(t.Key), t => (string)t.Value!);
                 Warnings = root["warnings"]?.AsArray().Select(w => (string)w!).ToList() ?? new List<string>();
                 GeneratedUtc = (string?)root["generatedUtc"];
-                RecipeSha256 = (string?)root["recipeSha256"];
+                SourcesSha256 = (string?)root["sourcesSha256"];
                 Available = true;
             }
             catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or NullReferenceException)
